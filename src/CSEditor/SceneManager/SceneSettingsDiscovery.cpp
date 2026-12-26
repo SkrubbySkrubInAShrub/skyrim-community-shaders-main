@@ -7,10 +7,12 @@
 #include "Features/Effects11/PresetManager.h"
 #include "PresetExportTransaction.h"
 #include "Presets/UnifiedPresetCatalog.h"
+#include "SceneSettingsContextRules.h"
 #include "SceneSettingsInternal.h"
 #include "SceneSettingsLocationTargets.h"
 #include "SceneSettingsOverwrites.h"
 #include "Utils/FileSystem.h"
+#include "Utils/Format.h"
 #include "Utils/PathKey.h"
 
 #include <algorithm>
@@ -23,9 +25,16 @@
 #include <ranges>
 #include <set>
 
+using namespace SceneSettingsContextRules;
 using namespace SceneSettingsInternal;
 using namespace SceneSettingsOverwrites;
 using namespace SceneSettingsLocationTargets;
+
+/** @brief File name of a preset's scene settings for one feature. */
+static std::filesystem::path GetPresetFileName(const std::string& packId, const std::string& featureShortName)
+{
+	return Util::PathHelpers::FromUtf8(std::format("{}_{}.json", packId, featureShortName));
+}
 
 void SceneSettingsManager::DiscoverOverwrites(SceneType type)
 {
@@ -81,21 +90,21 @@ void SceneSettingsManager::DiscoverOverwritesInDir(SceneType type, const std::fi
 		logger::info("[SceneSettings] {} overwrite scan: {} files, {} loaded", typeName, filesFound, overwritesLoaded);
 }
 
-std::vector<std::string> SceneSettingsManager::GetOverwriteModNames()
+std::vector<std::string> SceneSettingsManager::GetOverwritePackIds()
 {
 	// Best-effort: unlike ExportPreset, nothing is written here, so a partial load still returns
 	// whatever overwrites are already known rather than reporting nothing.
 	TryEnsureWeatherDataLoaded();
 	TryEnsureLocationDataLoaded();
 
-	std::vector<std::string> names;
+	std::vector<std::string> packIds;
 	const auto collect = [&](const std::vector<SettingEntry>& sourceEntries) {
 		for (const auto& entry : sourceEntries) {
 			if (entry.source != EntrySource::Overwrite)
 				continue;
-			auto name = GetOverwriteModName(entry);
-			if (!name.empty() && std::ranges::find(names, name) == names.end())
-				names.push_back(std::move(name));
+			auto packId = GetOverwritePackId(entry);
+			if (!packId.empty() && !std::ranges::contains(packIds, packId))
+				packIds.push_back(std::move(packId));
 		}
 	};
 
@@ -105,7 +114,7 @@ std::vector<std::string> SceneSettingsManager::GetOverwriteModNames()
 		collect(config.entries);
 	for (const auto& [configKey, config] : locationSceneConfigs)
 		collect(config.entries);
-	return names;
+	return packIds;
 }
 
 std::vector<std::filesystem::path> SceneSettingsManager::FindPresetFiles(const std::string& packId)
@@ -149,6 +158,28 @@ std::vector<std::filesystem::path> SceneSettingsManager::FindPresetFiles(const s
 	return found;
 }
 
+std::vector<std::filesystem::path> SceneSettingsManager::FindUserEntryFiles(const std::string& packId) const
+{
+	const auto packRoot = Util::PathHelpers::GetUnifiedPackPath(packId);
+	std::set<std::filesystem::path> found;
+	const auto collect = [&](const std::vector<SettingEntry>& sourceEntries, const std::filesystem::path& sceneDir) {
+		for (const auto& entry : sourceEntries) {
+			if (entry.source != EntrySource::User || entry.paused)
+				continue;
+			auto path = GetOverwriteDir(sceneDir, entry.period) / GetPresetFileName(packId, entry.featureShortName);
+			if (std::error_code ec; std::filesystem::exists(path, ec))
+				found.insert(std::move(path));
+		}
+	};
+	for (const auto type : { SceneType::InteriorOnly, SceneType::TimeOfDay })
+		collect(GetEntries(type), GetOverwritesPath(type, packRoot));
+	for (const auto& [weatherId, config] : weatherSceneConfigs)
+		collect(config.entries, GetWeatherOverwritesDir(packRoot) / Util::FormIdToSpid(weatherId));
+	for (const auto& [configKey, config] : locationSceneConfigs)
+		collect(config.entries, GetLocationOverwritesDir(packRoot) / config.formKey);
+	return { found.begin(), found.end() };
+}
+
 bool SceneSettingsManager::ExportPreset(const PresetExportInfo& info)
 try {
 	if (!IsValidPresetVersion(info.version)) {
@@ -157,10 +188,12 @@ try {
 	}
 
 	const bool exportEffects11 = info.type == PresetType::E11;
-	const bool hasScenePayload = HasAnyUserEntries() || !GetOverwriteModNames().empty();
-	// CS exports always bake scene files; E11 exports bake them when any scene layer exists. A Baseline
-	// export carries base settings only, so it leaves the pack's scene files alone.
-	bool exportScene = info.type == PresetType::CS || (info.type == PresetType::E11 && hasScenePayload);
+	const bool hasScenePayload = HasAnyUserEntries() || !GetOverwritePackIds().empty();
+	// A stackable Baseline takes only the user's entries: other packs' values would conflict with most presets.
+	const bool userLayersOnly = info.type == PresetType::Baseline;
+	// CS exports always bake scene files; E11 exports bake them when any scene layer exists.
+	bool exportScene = info.type == PresetType::CS || (info.type == PresetType::E11 && hasScenePayload) ||
+	                   (userLayersOnly && info.includeUserScene);
 
 	if (exportEffects11 && (!globals::features::effects11.loaded || !PresetManager::GetSingleton().CanExportActivePreset())) {
 		logger::error("[SceneSettings] Preset '{}' not exported: Effects 11 has no valid active ENB layout to copy", info.name);
@@ -183,7 +216,9 @@ try {
 	const auto safeModName = Util::FileHelpers::SanitizeFileName(info.name);
 	if (safeModName.empty() || IsReservedPresetName(safeModName))
 		return false;
-	if (const auto* pack = UnifiedPresetCatalog::GetSingleton().FindPack(safeModName); pack && !pack->AcceptsExport(info.type)) {
+	const bool addsBaselineLayers = userLayersOnly && (info.includeUserScene || info.includeUserForms);
+	if (const auto* pack = UnifiedPresetCatalog::GetSingleton().FindPack(safeModName);
+		pack && (!pack->AcceptsExport(info.type) || (addsBaselineLayers && !pack->AcceptsBaselineLayers()))) {
 		logger::error("[SceneSettings] Preset '{}' not exported: the existing pack is not a {} preset",
 			safeModName, UnifiedPresetCatalog::GetPresetTypeName(info.type));
 		return false;
@@ -237,11 +272,12 @@ try {
 	};
 
 	// Read before any sweep: exporting into the active pack reads its own Forms files as sources.
-	const bool exportForms = info.type != PresetType::Baseline;
+	const bool exportForms = !userLayersOnly || info.includeUserForms;
 	std::vector<FormEditSources::FormEdit> formEdits;
 	bool formSourcesRead = true;
 	if (exportForms)
-		wroteAll = formSourcesRead = FormEditSources::ReadEffectiveFormEdits(formEdits);
+		wroteAll = formSourcesRead = FormEditSources::ReadFormEdits(
+			userLayersOnly ? FormEditSources::GetUserKeys() : FormEditSources::GetEffectiveKeys(), formEdits);
 
 	const auto removeStaleFiles = [&](const std::vector<std::filesystem::path>& paths) {
 		for (const auto& path : paths) {
@@ -313,6 +349,8 @@ try {
 			std::string typeDescription;
 			json extraMetadata = json::object();
 			std::vector<const SettingEntry*> entries;
+			/// Merges only: deletions of values the pack itself supplies, dropped from it instead of recorded.
+			std::vector<const SettingEntry*> removals;
 		};
 		std::map<std::pair<std::filesystem::path, std::string>, PresetFile> files;
 
@@ -320,12 +358,22 @@ try {
 									 const std::filesystem::path& allowedRoot, const std::filesystem::path& baseDir,
 									 std::string_view sceneLabel, const json& extraMetadata = json::object()) {
 			const auto directory = GetOverwriteDir(baseDir, context.period);
+			const auto suppressesOtherPack = [&](const SettingEntry& deletion) {
+				return std::ranges::any_of(sourceEntries, [&](const SettingEntry& entry) {
+					return entry.source == EntrySource::Overwrite && EntryBelongsToContext(entry, context) &&
+					       IsSameSetting(entry, deletion.featureShortName, deletion.settingPath, deletion.settingKey) &&
+					       !Util::IEquals(GetOverwritePackId(entry), safeModName);
+				});
+			};
 			for (const auto& [identity, entry] : BuildEffectiveContextEntries(sourceEntries, context, true)) {
+				if (userLayersOnly && entry->source != EntrySource::User)
+					continue;
 				auto& file = files[{ directory, identity.featureShortName }];
 				file.allowedRoot = allowedRoot;
 				file.typeDescription = GetOverwriteTypeDescription(sceneLabel, context.period);
 				file.extraMetadata = extraMetadata;
-				file.entries.push_back(entry);
+				const bool dropsOwnValue = userLayersOnly && entry->deleted && !suppressesOtherPack(*entry);
+				(dropsOwnValue ? file.removals : file.entries).push_back(entry);
 			}
 		};
 
@@ -378,6 +426,10 @@ try {
 				}
 			}
 
+		// A merge keeps scene files whose values may name any of these.
+		if (userLayersOnly && std::filesystem::is_directory(packRoot / kPackFileDir))
+			for (const auto& file : std::filesystem::directory_iterator(packRoot / kPackFileDir))
+				usedFileDests.insert(Util::FileSystemPathKey(std::filesystem::path(kPackFileDir) / file.path().filename()));
 		// In-pack files are claimed across every output before any other source is named.
 		for (const auto& [fileKey, file] : files)
 			std::ranges::for_each(file.entries, reserveInPackSource);
@@ -388,11 +440,25 @@ try {
 			return false;
 		// The sweep runs only once every output is known, so a failure above costs nothing on disk. A file
 		// that survives it would be merged into rather than replaced, silently reviving a deleted setting.
-		removeStaleFiles(FindPresetFiles(safeModName));
+		// A Baseline merges on purpose, so the values from its earlier exports stay.
+		if (!userLayersOnly)
+			removeStaleFiles(FindPresetFiles(safeModName));
 
 		for (const auto& [key, file] : files) {
 			const auto& [directory, featureShortName] = key;
-			const auto path = directory / Util::PathHelpers::FromUtf8(std::format("{}_{}.json", safeModName, featureShortName));
+			const auto path = directory / GetPresetFileName(safeModName, featureShortName);
+			if (std::error_code ec; userLayersOnly && std::filesystem::is_directory(directory, ec)) {
+				// The first file in name order wins an address, so a hand-named sibling must not keep an old value.
+				auto superseded = file.entries;
+				superseded.insert(superseded.end(), file.removals.begin(), file.removals.end());
+				for (const auto& existing : GetSortedJsonFiles(directory, "preset files"))
+					if (!RemoveOverwriteFileEntries(existing, featureShortName, existing.filename() == path.filename() ? file.removals : superseded)) {
+						logger::error("[SceneSettings] Preset '{}' could not update '{}'", safeModName, Util::PathHelpers::ToUtf8(existing));
+						return false;
+					}
+			}
+			if (file.entries.empty())
+				continue;
 			if (!WriteGroupedOverwriteFile(file.allowedRoot, path, featureShortName, file.typeDescription, file.entries,
 					file.extraMetadata)) {
 				logger::error("[SceneSettings] Preset '{}' failed to write '{}'", safeModName, Util::PathHelpers::ToUtf8(path));
@@ -404,7 +470,7 @@ try {
 
 	if (exportForms) {
 		// The sweep would delete an unreadable source with nothing to replace it.
-		if (formSourcesRead)
+		if (formSourcesRead && !userLayersOnly)
 			removeStaleFiles(FormEditSources::ListPackFormFiles(packRoot));
 		const auto formsRoot = FormEditSources::GetPackFormsRoot(packRoot);
 		for (const auto& edit : formEdits) {
@@ -530,9 +596,12 @@ try {
 		if (exportScene && exportedIntoEnabledPack)
 			ReloadOverwrites();
 		if (exportForms && exportedIntoEnabledPack) {
-			// The pack now supplies these values; loose copies would shadow it.
+			// Loose copies would shadow the values this pack now supplies. One another pack outranks it on is kept.
 			for (const auto& edit : formEdits) {
 				std::error_code removeEc;
+				if (!std::filesystem::equivalent(FormEditSources::FindPackFile(edit.key),
+						FormEditSources::GetFilePath(FormEditSources::GetPackFormsRoot(targetRoot), edit.key), removeEc))
+					continue;
 				std::filesystem::remove(FormEditSources::GetFilePath(Util::PathHelpers::GetCommunityShaderPath(), edit.key), removeEc);
 			}
 			CSEditor::ReloadFormEdits();

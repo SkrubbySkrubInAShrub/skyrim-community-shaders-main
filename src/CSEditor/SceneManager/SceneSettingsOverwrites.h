@@ -50,6 +50,14 @@ namespace SceneSettingsOverwrites
 		const std::vector<const SceneSettingsManager::SettingEntry*>& entries,
 		const json& extraMetadata = json::object());
 
+	/**
+	 * @brief Drops settings, with their deletion and transition metadata, from an overwrite file of the given feature.
+	 * A file for another feature is left alone, and one left without settings is deleted.
+	 * @return False when the file could not be read or updated.
+	 */
+	bool RemoveOverwriteFileEntries(const std::filesystem::path& path, const std::string& featureShortName,
+		const std::vector<const SceneSettingsManager::SettingEntry*>& entries);
+
 	/** @param timeOfDayEnabled Receives the file's `timeOfDayEnabled` metadata, if it has any. */
 	bool ParseOverwriteFileEntries(const std::filesystem::path& filePath,
 		SceneSettingsManager::SceneType allowedType, bool requireNumeric,

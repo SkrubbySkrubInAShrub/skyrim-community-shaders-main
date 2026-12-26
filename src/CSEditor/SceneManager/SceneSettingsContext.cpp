@@ -103,11 +103,12 @@ SceneSettingsManager::EffectiveContextEntries SceneSettingsManager::BuildEffecti
 	return effectiveEntries;
 }
 
-std::string SceneSettingsManager::GetOverwriteModName(const SettingEntry& entry)
+std::string SceneSettingsManager::GetOverwritePackId(const SettingEntry& entry)
 {
-	const auto stem = Util::PathHelpers::ToUtf8(Util::PathHelpers::FromUtf8(entry.sourceFilename).stem());
-	const auto lastUnderscore = stem.rfind('_');
-	return lastUnderscore == std::string::npos ? stem : stem.substr(0, lastUnderscore);
+	for (auto folder = entry.sourcePath.parent_path(); folder.has_relative_path(); folder = folder.parent_path())
+		if (folder.parent_path().filename() == Util::PathHelpers::kUnifiedPresetsSubdir)
+			return Util::PathHelpers::ToUtf8(folder.filename());
+	return {};
 }
 
 SceneSettingsManager::SettingProvenance SceneSettingsManager::GetSettingProvenance(
@@ -337,11 +338,11 @@ void SceneSettingsManager::ClearContextEntries(const SceneContextId& context)
 		CommitContextUserEntryMutation(context);
 }
 
-bool SceneSettingsManager::HasAnyUserEntries() const
+bool SceneSettingsManager::HasAnyUserEntries(bool includePaused) const
 {
-	const auto hasUser = [](const std::vector<SettingEntry>& sourceEntries) {
+	const auto hasUser = [&](const std::vector<SettingEntry>& sourceEntries) {
 		return std::any_of(sourceEntries.begin(), sourceEntries.end(),
-			[](const SettingEntry& entry) { return entry.source == EntrySource::User; });
+			[&](const SettingEntry& entry) { return entry.source == EntrySource::User && (includePaused || !entry.paused); });
 	};
 	return std::any_of(entries.begin(), entries.end(),
 			   [&](const auto& item) { return hasUser(item.second); }) ||
@@ -351,22 +352,22 @@ bool SceneSettingsManager::HasAnyUserEntries() const
 			   [&](const auto& item) { return hasUser(item.second.entries); });
 }
 
-void SceneSettingsManager::ClearAllUserEntries()
+void SceneSettingsManager::ClearAllUserEntries(bool includePaused)
 {
 	// Unresolved raw entries stay in the document: they belong to features this session cannot judge.
 	bool changed = false;
 	for (auto& [type, sourceEntries] : entries)
-		if (IsEntryListSceneType(type) && EraseUserEntries(sourceEntries) != 0) {
+		if (IsEntryListSceneType(type) && EraseUserEntries(sourceEntries, includePaused) != 0) {
 			MarkEntryListUserSettingsModified(type);
 			changed = true;
 		}
 	for (auto& [weatherId, config] : weatherSceneConfigs)
-		if (EraseUserEntries(config.entries) != 0) {
+		if (EraseUserEntries(config.entries, includePaused) != 0) {
 			PrepareWeatherUserSettingsMutation(weatherId, false);
 			changed = true;
 		}
 	for (auto& [configKey, config] : locationSceneConfigs)
-		if (EraseUserEntries(config.entries) != 0) {
+		if (EraseUserEntries(config.entries, includePaused) != 0) {
 			locationUserSettingsModified = true;
 			changed = true;
 		}

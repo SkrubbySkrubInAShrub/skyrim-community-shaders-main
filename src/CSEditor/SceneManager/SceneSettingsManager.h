@@ -188,9 +188,11 @@ public:
 	};
 
 	/** @brief Removes the user's entries, leaving the overwrites. @return How many were removed. */
-	static size_t EraseUserEntries(std::vector<SettingEntry>& entries)
+	static size_t EraseUserEntries(std::vector<SettingEntry>& entries, bool includePaused = true)
 	{
-		return std::erase_if(entries, [](const SettingEntry& entry) { return entry.source == EntrySource::User; });
+		return std::erase_if(entries, [&](const SettingEntry& entry) {
+			return entry.source == EntrySource::User && (includePaused || !entry.paused);
+		});
 	}
 
 	/// One indexed value in an atomic scene-setting update.
@@ -227,14 +229,16 @@ public:
 		T value{};
 	};
 
-	/// Mods supplying overwrite entries anywhere, in discovery order, deduplicated. Loads weather and
-	/// location data first if not already loaded; returns whatever it has if either fails to load.
-	std::vector<std::string> GetOverwriteModNames();
+	/// Ids of the preset packs supplying overwrite entries anywhere, in discovery order, deduplicated. Loads weather
+	/// and location data first if not already loaded; returns whatever it has if either fails to load.
+	std::vector<std::string> GetOverwritePackIds();
 
 	/// Every scene file the pack of this name currently owns, across every scene directory in Presets/<Name>/.
 	static std::vector<std::filesystem::path> FindPresetFiles(const std::string& packId);
 	/// same, under any pack root
 	static std::vector<std::filesystem::path> FindPresetFiles(const std::filesystem::path& packRoot, const std::string& packId);
+	/** @brief The pack's existing scene files that a Baseline export would merge the user's entries into. */
+	std::vector<std::filesystem::path> FindUserEntryFiles(const std::string& packId) const;
 
 	using PresetType = UnifiedPresetCatalog::PresetType;
 
@@ -254,10 +258,14 @@ public:
 		std::map<std::string, json> baselines;
 		std::set<std::string> replaceBaselines;
 		std::map<std::string, bool> disableAtBoot;
+		/// Baseline only: merge the user's scene entries or form edits into the pack. CS and E11 always bake every layer.
+		bool includeUserScene = false;
+		bool includeUserForms = false;
 	};
 
 	/** @brief Bakes every context's winning values into Presets/<Name>/, replacing its scene files and merging its manifest and artwork.
 	 *  When type is E11, also saves and copies the active ENB layout into Presets/<Name>/effects11/.
+	 *  A Baseline takes only the user's own entries, merged over the scene files and forms the pack already has.
 	 *  @return Whether every file was written. */
 	bool ExportPreset(const PresetExportInfo& info);
 
@@ -813,8 +821,8 @@ public:
 	/// Readback comparison, tolerant of a feature storing a double-valued setting in a float.
 	static bool AppliedValuesEqual(const json& lhs, const json& rhs);
 
-	/// Mod name an overwrite entry came from: the filename stem up to the last underscore.
-	static std::string GetOverwriteModName(const SettingEntry& entry);
+	/** @brief Id of the preset pack an overwrite entry was loaded from; empty for a user entry. */
+	static std::string GetOverwritePackId(const SettingEntry& entry);
 
 	/// What a context's user entries amount to, for the page-wide actions that act on all of them.
 	struct ContextEntrySummary
@@ -835,11 +843,12 @@ public:
 	void ClearContextEntries(const SceneContextId& context);
 
 	/// Whether any user entry exists in any context, tombstones included.
-	bool HasAnyUserEntries() const;
+	bool HasAnyUserEntries(bool includePaused = true) const;
 
 	/** @brief Drops every user entry in every context, tombstones included.
-	 *  Suppressed mod values come back. Unresolved raw entries are left in the document. */
-	void ClearAllUserEntries();
+	 *  Suppressed mod values come back. Unresolved raw entries are left in the document.
+	 *  @param includePaused False after an export, which leaves paused entries out of the preset. */
+	void ClearAllUserEntries(bool includePaused = true);
 
 	/// Enables location discovery once Skyrim form data is guaranteed to be available.
 	void OnDataLoaded();

@@ -63,10 +63,10 @@ namespace
 
 	SceneSettingsManager::RevisionCache<std::vector<std::string>> modListCache;
 
-	const std::vector<std::string>& GetCachedModNames(SceneSettingsManager* manager)
+	const std::vector<std::string>& GetCachedPackIds(SceneSettingsManager* manager)
 	{
 		return modListCache.Get(manager->GetEntryPresentationRevision(),
-			[manager] { return manager->GetOverwriteModNames(); });
+			[manager] { return manager->GetOverwritePackIds(); });
 	}
 
 	/// The name is kept as typed; tags and plugins stay unparsed until export. Its artwork paths are the ones
@@ -78,11 +78,17 @@ namespace
 	/// Form edits a CS or E11 export carries, read once when the dialog opens.
 	FormEditSources::FormKeySet formEditKeys;
 	std::string formEditSummary;
+	/// The user's own form edits, which a Baseline export carries, read with the others.
+	FormEditSources::FormKeySet userFormEditKeys;
+	std::string userFormEditSummary;
 	std::string pickerSearch;
 
 	Util::DeferredModal dialog;
 	/// Also write the base Post Processing settings as the pack's Baseline file: how Post Processing presets are made.
 	bool includePostProcessing = false;
+	/// Merge the user's own scene settings or form edits into a Baseline pack.
+	bool includeUserScene = false;
+	bool includeUserForms = false;
 	/// Opened from Base Settings: a Baseline export with the form cut down to what a Baseline needs.
 	bool simplified = false;
 	/// Features whose base settings go into the pack's Baseline folder, ticked by the user.
@@ -91,24 +97,26 @@ namespace
 	/// Asks before applying the export would disable the enabled packs it conflicts with.
 	Util::ConfirmationPopup applyConfirmation;
 	std::string pendingApplyPackId;
+	bool pendingApplyHasScene = false;
 
-	/** @brief Applies the exported pack and drops the user entries it baked in from SceneManager.json. */
-	void ApplyExportedPack(SceneSettingsManager& manager, const std::string& packId)
+	/** @brief Applies the exported pack and, when it baked them in, drops the user's unpaused entries from SceneManager.json. */
+	void ApplyExportedPack(SceneSettingsManager& manager, const std::string& packId, bool bakedScene)
 	{
-		if (UnifiedPresetCatalog::GetSingleton().ApplyPack(packId, true, true))
-			manager.ClearAllUserEntries();
+		if (UnifiedPresetCatalog::GetSingleton().ApplyPack(packId, true, true) && bakedScene)
+			manager.ClearAllUserEntries(false);
 	}
 
 	/** @brief Applies the exported pack, first asking when that would disable conflicting packs. */
-	void RequestApplyExportedPack(SceneSettingsManager& manager, const std::string& packId)
+	void RequestApplyExportedPack(SceneSettingsManager& manager, const std::string& packId, bool bakedScene)
 	{
 		const auto& catalog = UnifiedPresetCatalog::GetSingleton();
 		const auto conflicts = catalog.GetConflictingPacks(packId);
 		if (conflicts.empty()) {
-			ApplyExportedPack(manager, packId);
+			ApplyExportedPack(manager, packId, bakedScene);
 			return;
 		}
 		pendingApplyPackId = packId;
+		pendingApplyHasScene = bakedScene;
 		applyConfirmation.title = T(TKEY("scene_export_apply_title"), "Apply exported preset");
 		applyConfirmation.message = catalog.DescribeConflicts(conflicts) +
 		                            T(TKEY("scene_export_apply_message"),
@@ -119,7 +127,21 @@ namespace
 		applyConfirmation.Request();
 	}
 
-	std::string DescribeCollision(std::string name, const std::vector<std::filesystem::path>& files)
+	/** @brief The pack the typed name targets, or null for a new one. */
+	const UnifiedPresetCatalog::PackInfo* FindTargetPack()
+	{
+		return UnifiedPresetCatalog::GetSingleton().FindPack(Util::FileHelpers::SanitizeFileName(form.name));
+	}
+
+	/** @brief Whether the export is a Baseline that may carry scene settings and form edits into its target. */
+	bool CanIncludeUserLayers()
+	{
+		const auto* pack = FindTargetPack();
+		return form.type == PresetType::Baseline && !simplified && (!pack || pack->AcceptsBaselineLayers());
+	}
+
+	/** @param merges Whether the export updates the files, as a Baseline does, rather than replacing them. */
+	std::string DescribeCollision(std::string name, const std::vector<std::filesystem::path>& files, bool merges)
 	{
 		std::string listed;
 		for (size_t index = 0; index < files.size() && index < kMaxListedFiles; ++index)
@@ -131,6 +153,11 @@ namespace
 		}
 
 		auto count = files.size();
+		if (merges)
+			return std::vformat(T(TKEY("scene_export_update_message"),
+									"'{}' already has {} file(s) this export updates. Your values win where both set the same "
+									"thing, and the rest of the preset is kept.{}"),
+				std::make_format_args(name, count, listed));
 		return std::vformat(T(TKEY("scene_export_replace_message"),
 								"'{}' already has {} file(s) on disk. Exporting deletes every one of "
 								"them and writes this preset in their place. If another mod owns "
@@ -175,13 +202,13 @@ namespace
 			std::make_format_args(total, breakdown));
 	}
 
-	/** @brief The CS Editor form edits a CS or E11 export carries. */
-	void DrawFormEditSummary()
+	/** @brief The CS Editor form edits the export carries. */
+	void DrawFormEditSummary(const FormEditSources::FormKeySet& keys, const std::string& summary)
 	{
-		if (formEditKeys.empty())
+		if (keys.empty())
 			Util::Text::Disabled("%s", T(TKEY("scene_export_no_form_edits"), "No edited forms to include."));
 		else
-			ImGui::TextUnformatted(formEditSummary.c_str());
+			ImGui::TextUnformatted(summary.c_str());
 		Util::AddTooltip(T(TKEY("scene_export_form_edits_tooltip"),
 			"Weather, lighting, ImageSpace and other form edits saved in the CS Editor. They are written into the pack."));
 	}
@@ -223,7 +250,9 @@ namespace
 		BrowserUI::HelpMarkerRight(T(TKEY("scene_export_guide"),
 			"Packages your work into Presets/<Name>/, so it can be shared and applied from the Presets page.\n\n"
 			"Preset type: CS carries scene settings, edited forms and ticked base settings. E11 adds the active "
-			"Effects 11 ENB files. Baseline carries only the ticked base settings.\n"
+			"Effects 11 ENB files. Baseline carries the ticked base settings and stacks beside other presets.\n"
+			"Include my scene settings / edited forms (Baseline): merges your own edits into the pack. What the pack "
+			"already has is kept, and other presets' values are left out.\n"
 			"Include Post Processing: saves your current Post Processing settings in the pack.\n"
 			"Mods supplying values: scene settings from the active preset and installed mods, baked in with yours.\n"
 			"Base settings to include: each ticked feature's own settings, applied with the preset.\n"
@@ -324,6 +353,8 @@ namespace
 		form.csVersion = PresetCompatibility::CurrentCsVersionString();
 		form.requiredFeatures = DetectRequiredFeatures();
 		includePostProcessing = false;
+		includeUserScene = false;
+		includeUserForms = false;
 		simplified = false;
 		baselineFeatures.clear();
 		presetTags.clear();
@@ -379,6 +410,10 @@ namespace
 					includePostProcessing = true;
 				else if (IsBaselineCandidate(Feature::FindFeatureByShortName(shortName)))
 					SetBaselineSelected(shortName, true);
+			}
+			if (pack->AcceptsBaselineLayers()) {
+				includeUserScene |= pack->hasCSPresets;
+				includeUserForms |= pack->hasFormEdits;
 			}
 		}
 		if (const auto meta = SceneSettingsManager::ReadPresetMetadata(Util::PathHelpers::GetUnifiedPackPath(packId)))
@@ -706,6 +741,8 @@ namespace
 		if (includePostProcessing && CanIncludePostProcessing())
 			require(PostProcessingPresets::kFeatureShortName);
 		std::erase_if(info.requiredFeatures, IsCoreFeature);
+		info.includeUserScene = includeUserScene && CanIncludeUserLayers();
+		info.includeUserForms = includeUserForms && CanIncludeUserLayers();
 		return info;
 	}
 
@@ -770,15 +807,68 @@ namespace
 		ImGui::SameLine(0.0f, style.ItemSpacing.x);
 		DrawPresetTypeOption(T(TKEY("scene_export_type_baseline"), "Baseline"), PresetType::Baseline,
 			T(TKEY("scene_export_type_baseline_tooltip"),
-				"Base settings only: the features you tick, without scene layers or Effects 11 files."));
+				"The base settings you tick, plus your own scene settings and edited forms if you include them. It stacks "
+				"beside the active CS or E11 preset."));
 		if (!e11Ready && form.type == PresetType::E11)
 			form.type = PresetType::CS;
 	}
 
-	/** @brief Mods supplying scene values, which a Baseline leaves out. */
+	/** @brief Where a Baseline's scene layer comes from: the user's edits, the target pack, and the presets left out. */
+	void DrawUserSceneSources(SceneSettingsManager* manager)
+	{
+		const auto* pack = FindTargetPack();
+		const bool hasEdits = manager->HasAnyUserEntries(false);
+		if (hasEdits)
+			ImGui::TextWrapped("%s", T(TKEY("scene_export_source_user"), "Included: your scene edits"));
+		else
+			Util::Text::Disabled("%s", T(TKEY("scene_export_no_scene_edits"), "No scene edits of yours to include."));
+		if (pack && pack->hasCSPresets)
+			ImGui::TextWrapped("%s", I18n::GetSingleton()->Format("cs_editor.scene_export_source_kept",
+															 { { "name", pack->name } }, "Kept: the scene settings already in {name}")
+										 .c_str());
+
+		std::vector<std::string> leftOut;
+		std::ranges::copy_if(GetCachedPackIds(manager), std::back_inserter(leftOut),
+			[&](const std::string& packId) { return !pack || packId != pack->id; });
+		if (!leftOut.empty())
+			Util::Text::Disabled("%s", I18n::GetSingleton()->Format("cs_editor.scene_export_source_left_out",
+															   { { "names", JoinList(leftOut) } }, "Left out, from other presets: {names}")
+										   .c_str());
+	}
+
+	/** @brief Opt-ins that merge the user's own scene settings and form edits into a Baseline pack. */
+	void DrawUserLayerOptions(SceneSettingsManager* manager)
+	{
+		const bool available = CanIncludeUserLayers();
+		const char* unavailable = T(TKEY("scene_export_user_layers_unavailable"),
+			"This is a CS or E11 preset, which keeps its own scene settings and forms. Pick a Baseline or a new name.");
+		// A disabled option is shown unticked, since the export leaves it out.
+		const auto drawOption = [&](const char* label, bool& include, const char* tooltip) {
+			bool shown = include && available;
+			{
+				Util::DisableGuard disable(!available);
+				if (ImGui::Checkbox(label, &shown))
+					include = shown;
+			}
+			Util::AddTooltip(available ? tooltip : unavailable, Util::kTooltipWhenDisabled);
+			return shown;
+		};
+		if (drawOption(T(TKEY("scene_export_include_scene"), "Include my scene settings"), includeUserScene,
+				T(TKEY("scene_export_include_scene_tooltip"),
+					"Merges your own scene edits, from every context, into the preset. Paused entries and values from other "
+					"presets are left out.")))
+			DrawUserSceneSources(manager);
+		if (drawOption(T(TKEY("scene_export_include_forms"), "Include my edited forms"), includeUserForms,
+				T(TKEY("scene_export_include_forms_tooltip"),
+					"Merges your own weather, lighting, ImageSpace and other form edits into the preset. Forms the preset "
+					"already has are kept.")))
+			DrawFormEditSummary(userFormEditKeys, userFormEditSummary);
+	}
+
+	/** @brief Presets supplying scene values, which a CS or E11 export bakes in. */
 	void DrawModList(SceneSettingsManager* manager)
 	{
-		const auto& modNames = GetCachedModNames(manager);
+		const auto& modNames = GetCachedPackIds(manager);
 		if (modNames.empty()) {
 			Util::Text::Disabled("%s", T(TKEY("scene_export_no_mods"), "No mods are supplying values."));
 			return;
@@ -792,6 +882,29 @@ namespace
 				ImGui::Text("%zu. %s", index + 1, modNames[index].c_str());
 		}
 		ImGui::EndChild();
+	}
+
+	/** @brief The existing files of a pack that a Baseline export updates. */
+	std::vector<std::filesystem::path> FindUpdatedFiles(const SceneSettingsManager& manager, const std::string& packId)
+	{
+		const auto packRoot = Util::PathHelpers::GetUnifiedPackPath(packId);
+		std::vector<std::filesystem::path> files;
+		const auto addExisting = [&](std::filesystem::path path) {
+			if (std::error_code ec; std::filesystem::exists(path, ec))
+				files.push_back(std::move(path));
+		};
+		const auto info = BuildExportInfo(packId);
+		if (info.includeUserScene)
+			files = manager.FindUserEntryFiles(packId);
+		if (info.includeUserForms)
+			for (const auto& key : userFormEditKeys)
+				addExisting(FormEditSources::GetFilePath(FormEditSources::GetPackFormsRoot(packRoot), key));
+		auto features = baselineFeatures;
+		if (includePostProcessing && CanIncludePostProcessing())
+			features.push_back(PostProcessingPresets::kFeatureShortName);
+		for (const auto& shortName : features)
+			addExisting(BaselineManager::GetSingleton()->GetExportDestination(packId, shortName));
+		return files;
 	}
 
 	/** @brief Name, version, author, description and tags. */
@@ -855,13 +968,16 @@ namespace
 		const auto* existingPack = UnifiedPresetCatalog::GetSingleton().FindPack(sanitizedName);
 		const bool typeMismatch = existingPack && !existingPack->AcceptsExport(form.type);
 		// A CS export with no scene settings, base settings or form edits would write an empty pack.
-		const bool nothingToExport = form.type == PresetType::Baseline ? !HasBaselinePayload() :
+		const bool hasUserLayers = CanIncludeUserLayers() && ((includeUserScene && manager->HasAnyUserEntries(false)) ||
+																 (includeUserForms && !userFormEditKeys.empty()));
+		const bool nothingToExport = form.type == PresetType::Baseline ? !HasBaselinePayload() && !hasUserLayers :
 		                             form.type == PresetType::CS       ? !manager->HasAnyUserEntries() && !hasMods && !HasBaselinePayload() && formEditKeys.empty() :
 		                                                                 false;
 		ImGui::BeginDisabled(sanitizedName.empty() || reservedName || !validVersion || typeMismatch || nothingToExport);
 		if (Util::Button(T(TKEY("scene_export_confirm"), "Export"))) {
-			collidingFiles = SceneSettingsManager::FindPresetFiles(sanitizedName);
-			if (form.type != PresetType::Baseline)
+			const bool merges = form.type == PresetType::Baseline;
+			collidingFiles = merges ? FindUpdatedFiles(*manager, sanitizedName) : SceneSettingsManager::FindPresetFiles(sanitizedName);
+			if (!merges)
 				std::ranges::copy(FormEditSources::ListPackFormFiles(Util::PathHelpers::GetUnifiedPackPath(sanitizedName)),
 					std::back_inserter(collidingFiles));
 			exportConfirmation.title = T(TKEY("scene_export_title"), "Export preset");
@@ -869,9 +985,11 @@ namespace
 			                                 std::vformat(T(TKEY("scene_export_create_message"),
 															  "Write your settings out as the preset '{}'?"),
 												 std::make_format_args(sanitizedName)) :
-			                                 DescribeCollision(sanitizedName, collidingFiles);
+			                                 DescribeCollision(sanitizedName, collidingFiles, merges);
 			exportConfirmation.confirmLabel = collidingFiles.empty() ?
 			                                      T(TKEY("scene_export_confirm"), "Export") :
+			                                  merges ?
+			                                      T(TKEY("scene_export_update_confirm"), "Update") :
 			                                      T(TKEY("scene_export_replace_confirm"), "Delete and replace");
 			exportConfirmation.cancelLabel = T(TKEY("cancel"), "Cancel");
 			exportConfirmation.Request();
@@ -908,9 +1026,11 @@ namespace
 			ImGui::Separator();
 			if (!baselineOnly) {
 				DrawModList(&manager);
-				DrawFormEditSummary();
-				ImGui::Separator();
+				DrawFormEditSummary(formEditKeys, formEditSummary);
+			} else {
+				DrawUserLayerOptions(&manager);
 			}
+			ImGui::Separator();
 		} else {
 			DrawPostProcessingOption();
 		}
@@ -924,7 +1044,7 @@ namespace
 			DrawArtworkAndCompatibility();
 		}
 
-		DrawExportButton(&manager, !GetCachedModNames(&manager).empty());
+		DrawExportButton(&manager, !GetCachedPackIds(&manager).empty());
 	}
 }
 
@@ -933,7 +1053,7 @@ bool ScenePresetExport::CanExport()
 	auto* manager = SceneSettingsManager::GetSingleton();
 	if (!manager)
 		return false;
-	if (manager->HasAnyUserEntries() || !GetCachedModNames(manager).empty() || CSEditor::HasWidgetJsonFiles())
+	if (manager->HasAnyUserEntries() || !GetCachedPackIds(manager).empty() || CSEditor::HasWidgetJsonFiles())
 		return true;
 	// E11-only export: no scene layer yet, but the live Effects 11 preset can still be written out.
 	// Post Processing alone is enough: its base settings can always go out as a preset.
@@ -958,6 +1078,8 @@ void ScenePresetExport::Open()
 	UnifiedPresetCatalog::GetSingleton().Discover();
 	formEditKeys = FormEditSources::GetEffectiveKeys();
 	formEditSummary = DescribeFormEdits(formEditKeys);
+	userFormEditKeys = FormEditSources::GetUserKeys();
+	userFormEditSummary = DescribeFormEdits(userFormEditKeys);
 }
 
 void ScenePresetExport::OpenBaseline(const std::string& featureShortName)
@@ -999,15 +1121,23 @@ void ScenePresetExport::Draw()
 			UnifiedPresetCatalog::GetSingleton().Discover();
 			BaselineManager::GetSingleton()->Refresh();
 			globals::state->ReapplySettingsLayers();
-			if (info.type != PresetType::Baseline)
-				RequestApplyExportedPack(*manager, sanitizedName);
-			else
-				UnifiedPresetCatalog::GetSingleton().ReapplyIfInUse(sanitizedName);
+			auto& catalog = UnifiedPresetCatalog::GetSingleton();
+			const bool baselineOnly = info.type == PresetType::Baseline && !info.includeUserScene && !info.includeUserForms;
+			if (!baselineOnly && !catalog.ConflictsWithActivePack(sanitizedName)) {
+				RequestApplyExportedPack(*manager, sanitizedName, info.type != PresetType::Baseline || info.includeUserScene);
+			} else {
+				catalog.ReapplyIfInUse(sanitizedName);
+				if (!baselineOnly)
+					EditorWindow::GetSingleton()->ShowNotification(
+						I18n::GetSingleton()->Format("cs_editor.scene_export_conflicts_active", { { "name", sanitizedName } },
+							"'{name}' was exported but not applied: it changes values the active preset also sets. Your edits are kept."),
+						Util::Colors::GetWarning(), EditorWindow::kLongNotificationDuration);
+			}
 		}
 	}
 
 	if (applyConfirmation.Draw())
-		ApplyExportedPack(*manager, pendingApplyPackId);
+		ApplyExportedPack(*manager, pendingApplyPackId, pendingApplyHasScene);
 }
 
 #undef I18N_KEY_PREFIX

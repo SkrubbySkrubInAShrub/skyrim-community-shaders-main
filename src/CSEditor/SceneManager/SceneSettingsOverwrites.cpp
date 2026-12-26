@@ -1,7 +1,9 @@
 #include "SceneSettingsOverwrites.h"
 
 #include "Feature.h"
+#include "Presets/PresetActivation.h"
 #include "Utils/FileSystem.h"
+#include "Utils/SettingsCatalog.h"
 
 #include <algorithm>
 #include <filesystem>
@@ -148,6 +150,38 @@ namespace SceneSettingsOverwrites
 		if (entryDeletions.empty())
 			metadata.erase(kMetadataEntryDeletionsKey);
 
+		return Util::FileHelpers::WriteJsonAtomically(path, data, kOverwriteJsonIndent, "overwrite file");
+	}
+
+	bool RemoveOverwriteFileEntries(const std::filesystem::path& path, const std::string& featureShortName,
+		const std::vector<const SceneSettingsManager::SettingEntry*>& entries)
+	{
+		if (entries.empty())
+			return true;
+		json data;
+		if (!ReadBoundedSceneJson(path, data))
+			return false;
+		if (PresetActivation::SceneFeatureName(path, data) != featureShortName)
+			return true;
+
+		bool changed = false;
+		for (const auto* entry : entries) {
+			changed |= RemoveObjectValueAtPath(data, entry->settingPath, 0, entry->settingKey);
+			if (const auto metadata = data.find(kMetadataKey); metadata != data.end() && metadata->is_object())
+				for (const auto* key : { kMetadataEntryDeletionsKey, kMetadataEntryTransitionsKey })
+					if (const auto states = metadata->find(key); states != metadata->end())
+						RemoveObjectValueAtPath(*states, entry->settingPath, 0, entry->settingKey);
+		}
+		if (!changed)
+			return true;
+
+		auto settings = data;
+		Util::Settings::EraseMetadataKeys(settings);
+		if (settings.empty()) {
+			std::error_code ec;
+			std::filesystem::remove(path, ec);
+			return !ec;
+		}
 		return Util::FileHelpers::WriteJsonAtomically(path, data, kOverwriteJsonIndent, "overwrite file");
 	}
 

@@ -119,6 +119,8 @@ public:
 			const auto otherType = exportType == PresetType::E11 ? PresetType::CS : PresetType::E11;
 			return IsType(exportType) || !IsType(otherType);
 		}
+		/** @brief Whether a Baseline export may merge scene settings or form edits into the pack; a CS or E11 pack keeps its own. */
+		bool AcceptsBaselineLayers() const { return IsPipelineNeutral() || (!type && !HasReplaceablePayload()); }
 	};
 
 	static UnifiedPresetCatalog& GetSingleton();
