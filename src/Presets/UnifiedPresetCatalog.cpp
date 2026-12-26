@@ -5,6 +5,7 @@
 #include "CSEditor/FormEditSources.h"
 #include "CSEditor/SceneManager/PresetExportTransaction.h"
 #include "CSEditor/SceneManager/SceneManager.h"
+#include "CSEditor/SceneManager/SceneSettingsInternal.h"
 #include "CSEditor/SceneManager/SceneSettingsManager.h"
 #include "CSEditor/WeatherUtils.h"
 #include "Feature.h"
@@ -259,6 +260,41 @@ namespace
 		names += (names.empty() ? "" : ", ") + (pack.name.empty() ? pack.id : pack.name);
 	}
 
+	/** @brief A scene folder name from a footprint address, as the user knows it: a form, a period or a scene type. */
+	std::string DescribeSceneFolder(const std::string& folder)
+	{
+		using SSM = SceneSettingsManager;
+		if (const auto form = Util::ParseSpid(folder); form.pluginName == PresetActivation::kResolvedPlugin)
+			return Util::GetFormDisplayName(form.localFormId);
+		for (const auto period : SSM::kPeriods)
+			if (Util::IEquals(folder, SSM::GetPeriodName(period)))
+				return SSM::GetPeriodDisplayName(period);
+		for (const auto& [name, label] : {
+				 std::pair{ "InteriorOnly", T("cs_editor.scene_page_group_interior", "Interior") },
+				 std::pair{ "TimeOfDay", T("cs_editor.scene_page_group_time_of_day", "Time of Day") },
+				 std::pair{ "Weather", T("cs_editor.scene_page_group_weather", "Weather") },
+				 std::pair{ "Locations", T("cs_editor.scene_page_group_location", "Location") } })
+			if (Util::IEquals(folder, name))
+				return label;
+		return folder;
+	}
+
+	/** @brief "Location, WhiterunBreezehome (165A3): Exponential Height Fog, Fog Density" for a footprint address. */
+	std::string DescribeAddress(const std::string& address)
+	{
+		// The first segment is the footprint's own category.
+		auto segments = address | std::views::split('/') | std::views::drop(1) | std::ranges::to<std::vector<std::string>>();
+		const auto feature = std::ranges::find_if(segments, [](const std::string& segment) { return Feature::FindFeatureByShortName(segment) != nullptr; });
+		std::string context;
+		for (const auto& folder : std::ranges::subrange(segments.begin(), feature))
+			context += (context.empty() ? "" : ", ") + DescribeSceneFolder(folder);
+		if (feature == segments.end() || std::next(feature) == segments.end())
+			return context;
+		const std::vector<std::string> settingPath(std::next(feature), std::prev(segments.end()));
+		return std::format("{}: {}, {}", context, SceneSettingsManager::GetFeatureDisplayName(*feature),
+			SceneSettingsInternal::GetSceneSettingDisplayName(*feature, settingPath, segments.back()));
+	}
+
 	/** @brief What the conflict scan needs of a pack, copied so the worker never touches the catalog. */
 	struct FootprintSource
 	{
@@ -433,6 +469,18 @@ bool UnifiedPresetCatalog::ConflictsWithActivePack(const std::string& id) const
 	const auto active = sceneFootprints.find(activePackId);
 	return own != sceneFootprints.end() && active != sceneFootprints.end() &&
 	       PresetActivation::Conflicts(own->second, active->second);
+}
+
+const std::vector<std::string>& UnifiedPresetCatalog::GetConflictingSettings(const std::string& id, const std::string& otherId) const
+{
+	const auto [cached, inserted] = conflictingSettings.try_emplace({ id, otherId });
+	const auto& sceneFootprints = GetSceneFootprints();
+	const auto own = sceneFootprints.find(id);
+	const auto other = sceneFootprints.find(otherId);
+	if (inserted && own != sceneFootprints.end() && other != sceneFootprints.end())
+		for (const auto& address : PresetActivation::ConflictingAddresses(own->second, other->second))
+			cached->second.push_back(DescribeAddress(address));
+	return cached->second;
 }
 
 std::string UnifiedPresetCatalog::DescribeConflicts(const std::vector<std::string>& ids) const
@@ -715,6 +763,7 @@ const PresetActivation::PackFootprints& UnifiedPresetCatalog::GetSceneFootprints
 void UnifiedPresetCatalog::StartConflictScan()
 {
 	assert(IsConflictScanDone());
+	conflictingSettings.clear();
 	// Copied, since packs may be rescanned or sorted while the worker runs.
 	std::vector<FootprintSource> sources;
 	for (const auto& pack : packs)

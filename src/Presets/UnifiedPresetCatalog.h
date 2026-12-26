@@ -3,6 +3,7 @@
 #include <d3d11.h>
 #include <filesystem>
 #include <future>
+#include <map>
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <string>
@@ -162,6 +163,9 @@ public:
 	/** @brief Whether a pipeline-neutral pack sets an address the active pack sets differently. Applying it is
 	 *  refused, since it must never disable the pack that owns the pipeline. Waits for a running conflict scan. */
 	bool ConflictsWithActivePack(const std::string& id) const;
+	/** @brief Readable names of the scene settings, forms and controls two packs set differently, cached until the
+	 *  next Discover. Waits for a running conflict scan. */
+	const std::vector<std::string>& GetConflictingSettings(const std::string& id, const std::string& otherId) const;
 	/** @brief "Applying this preset will disable ...:" followed by one line per pack name, for an apply confirmation. */
 	std::string DescribeConflicts(const std::vector<std::string>& ids) const;
 
@@ -320,6 +324,8 @@ private:
 	/// Scene packs composed together: activePackId, which owns the pipeline, plus any pipeline-neutral packs.
 	std::vector<std::string> enabledScenePackIds;
 	std::shared_future<PresetActivation::PackFootprints> conflictScan;
+	/// GetConflictingSettings answers for the current scan, by pack id pair.
+	mutable std::map<std::pair<std::string, std::string>, std::vector<std::string>> conflictingSettings;
 	/// A thread rather than std::async, whose future waits forever at process exit once Windows has killed the worker.
 	std::jthread conflictScanWorker;
 	std::vector<std::string> baselinePackIds;

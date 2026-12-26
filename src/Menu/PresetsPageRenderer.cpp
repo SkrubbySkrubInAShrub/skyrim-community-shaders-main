@@ -27,6 +27,7 @@
 #include <imgui.h>
 #include <imgui_internal.h>
 #include <imgui_stdlib.h>
+#include <ranges>
 #include <string>
 #include <vector>
 
@@ -102,6 +103,23 @@ namespace
 	{
 		if (UnifiedPresetCatalog::GetSingleton().ApplyPack(pack.id, true, true))
 			logger::info("[Presets] Applied pack '{}'", pack.id);
+	}
+
+	/// Conflicting settings listed under a warning before the rest are only counted.
+	constexpr size_t kMaxListedConflicts = 5;
+
+	/** @brief Lists the settings two packs set differently, so an author can find them. */
+	void DrawConflictingSettings(const std::string& packId, const std::string& otherId)
+	{
+		const auto& settings = UnifiedPresetCatalog::GetSingleton().GetConflictingSettings(packId, otherId);
+		ImGui::Indent();
+		for (const auto& setting : settings | std::views::take(kMaxListedConflicts))
+			Util::Text::WrappedSecondary("%s", setting.c_str());
+		if (settings.size() > kMaxListedConflicts)
+			Util::Text::WrappedSecondary("%s", I18n::GetSingleton()->Format("menu.presets.conflict_more",
+																	   { { "count", std::to_string(settings.size() - kMaxListedConflicts) } }, "and {count} more")
+												   .c_str());
+		ImGui::Unindent();
 	}
 
 	Util::ConfirmationPopup applyConfirmation;
@@ -792,15 +810,18 @@ void PresetsPageRenderer::RenderDetail()
 				if (!catalog.IsConflictScanDone()) {
 					if (pack->valid)
 						Util::Text::WrappedSecondary("%s", T("menu.presets.conflict_checking", "Checking for conflicts..."));
-				} else if (catalog.ConflictsWithActivePack(pack->id))
+				} else if (catalog.ConflictsWithActivePack(pack->id)) {
 					Util::Text::WrappedWarning("%s", T("menu.presets.conflict_active", "Cannot be applied: it sets values the active preset sets differently."));
-				else if (!catalog.IsScenePackEnabled(pack->id) && !catalog.IsBaselineEnabled(pack->id)) {
+					DrawConflictingSettings(pack->id, catalog.GetActivePackId());
+				} else if (!catalog.IsScenePackEnabled(pack->id) && !catalog.IsBaselineEnabled(pack->id)) {
 					const auto conflicts = catalog.GetConflictingPacks(pack->id);
 					if (!conflicts.empty()) {
 						Util::Text::WrappedWarning("%s", T("menu.presets.conflict_disabled", "Enabling this preset will disable:"));
 						for (const auto& id : conflicts)
-							if (const auto* other = catalog.FindPack(id))
+							if (const auto* other = catalog.FindPack(id)) {
 								ImGui::BulletText("%s", other->name.c_str());
+								DrawConflictingSettings(pack->id, id);
+							}
 					}
 				}
 			}
@@ -1033,8 +1054,12 @@ void PresetsPageRenderer::RenderScreenshotLightbox()
 
 void PresetsPageRenderer::EnsureDiscovered()
 {
-	if (discovered)
+	// The menu can open while the game is still loading; that scan could not look up plugins or forms.
+	static bool scannedWithLoadOrder = false;
+	const bool loadOrderKnown = PresetCompatibility::IsLoadOrderKnown();
+	if (discovered && (scannedWithLoadOrder || !loadOrderKnown))
 		return;
+	scannedWithLoadOrder = loadOrderKnown;
 	auto& catalog = UnifiedPresetCatalog::GetSingleton();
 	catalog.Discover();
 	discovered = true;
