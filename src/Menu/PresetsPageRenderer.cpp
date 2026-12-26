@@ -94,14 +94,12 @@ namespace
 
 	bool CanApplyPack(const UnifiedPresetCatalog::PackInfo& pack)
 	{
-		const auto& catalog = UnifiedPresetCatalog::GetSingleton();
-		return pack.valid && (pack.hasEffects11 || pack.hasCSPresets || pack.hasBaseline || pack.hasFormEdits) &&
-		       catalog.IsConflictScanDone() && !catalog.ConflictsWithActivePack(pack.id);
+		return pack.valid && (pack.hasEffects11 || pack.hasCSPresets || pack.hasBaseline || pack.hasFormEdits);
 	}
 
 	void ApplyPack(const UnifiedPresetCatalog::PackInfo& pack)
 	{
-		if (UnifiedPresetCatalog::GetSingleton().ApplyPack(pack.id, true, true))
+		if (UnifiedPresetCatalog::GetSingleton().ApplyPack(pack.id))
 			logger::info("[Presets] Applied pack '{}'", pack.id);
 	}
 
@@ -122,6 +120,26 @@ namespace
 		ImGui::Unindent();
 	}
 
+	/** @brief Lists the enabled packs this one shares scene settings or forms with, by which of the two wins. */
+	void DrawConflicts(const UnifiedPresetCatalog& catalog, const UnifiedPresetCatalog::PackInfo& pack)
+	{
+		const auto conflicts = catalog.GetConflictingPacks(pack.id);
+		for (const bool wins : { true, false }) {
+			bool headingDrawn = false;
+			for (const auto& id : conflicts) {
+				const auto* other = catalog.FindPack(id);
+				if (!other || catalog.WinsOver(pack.id, id) != wins)
+					continue;
+				if (!std::exchange(headingDrawn, true))
+					Util::Text::WrappedWarning("%s", !wins                               ? T("menu.presets.conflict_overridden", "Overridden by:") :
+													 catalog.IsScenePackEnabled(pack.id) ? T("menu.presets.conflict_overrides", "Overrides:") :
+																						   T("menu.presets.conflict_would_override", "When applied, overrides:"));
+				ImGui::BulletText("%s", other->name.c_str());
+				DrawConflictingSettings(pack.id, id);
+			}
+		}
+	}
+
 	Util::ConfirmationPopup applyConfirmation;
 	/// Pack awaiting applyConfirmation; looked up again on confirm since a rescan may replace it.
 	std::string pendingApplyPackId;
@@ -129,8 +147,7 @@ namespace
 	/** @brief Applies the pack, first asking for confirmation when its compatibility check found problems. */
 	void RequestApplyPack(const UnifiedPresetCatalog::PackInfo& pack)
 	{
-		const auto conflicts = UnifiedPresetCatalog::GetSingleton().GetConflictingPacks(pack.id);
-		if (!pack.compat.HasIssues() && conflicts.empty()) {
+		if (!pack.compat.HasIssues()) {
 			ApplyPack(pack);
 			return;
 		}
@@ -139,8 +156,6 @@ namespace
 			if (!line->empty())
 				message += *line + "\n";
 		}
-		if (!conflicts.empty())
-			message += UnifiedPresetCatalog::GetSingleton().DescribeConflicts(conflicts);
 		message += T("menu.presets.compat_apply_anyway", "Apply it anyway?");
 
 		pendingApplyPackId = pack.id;
@@ -519,19 +534,19 @@ void PresetsPageRenderer::DrawOpenCSEditorButton(const char* id)
 	Util::AddTooltip(T("menu.presets.open_cs_editor_tooltip", "Open the CS Editor for weather, lighting, and scene editing."));
 }
 
-void PresetsPageRenderer::RenderBaselineOrder()
+void PresetsPageRenderer::RenderLoadOrder()
 {
 	auto& catalog = UnifiedPresetCatalog::GetSingleton();
-	const auto& ids = catalog.GetBaselinePackIds();
+	const auto& ids = catalog.GetLoadOrder();
 	if (ids.size() < 2)
 		return;
 
 	{
 		MenuFonts::FontRoleGuard heading(Menu::FontRole::Subheading);
-		ImGui::TextUnformatted(T("menu.presets.baseline_order", "Baseline Load Order"));
+		ImGui::TextUnformatted(T("menu.presets.load_order", "Load Order"));
 	}
-	Util::AddTooltip(T("menu.presets.baseline_order_tooltip",
-		"Enabled Baseline packs, highest priority first. A pack wins any setting it shares with the packs below it; your own edits still win over all of them."));
+	Util::AddTooltip(T("menu.presets.load_order_tooltip",
+		"Enabled presets, highest priority first. A preset wins any setting or form edit it shares with the presets below it. A location or weather setting still wins over a broader one, whichever preset it is from, and your own edits win over all of them."));
 	ImGui::Separator();
 
 	// Highest priority first, like a datapack list. Moves apply after the loop so the list is not edited mid-draw.
@@ -543,7 +558,7 @@ void PresetsPageRenderer::RenderBaselineOrder()
 
 		{
 			const Util::DisableGuard disable(row == 0);
-			if (Util::IconButton("##up", Icons::TI(ICON_TI_CHEVRON_UP), T("menu.presets.baseline_move_up", "Raise priority"))) {
+			if (Util::IconButton("##up", Icons::TI(ICON_TI_CHEVRON_UP), T("menu.presets.move_up", "Raise priority"))) {
 				moveId = id;
 				moveRaise = true;
 			}
@@ -551,7 +566,7 @@ void PresetsPageRenderer::RenderBaselineOrder()
 		ImGui::SameLine(0.0f, ImGui::GetStyle().ItemInnerSpacing.x);
 		{
 			const Util::DisableGuard disable(row + 1 == ids.size());
-			if (Util::IconButton("##down", Icons::TI(ICON_TI_CHEVRON_DOWN), T("menu.presets.baseline_move_down", "Lower priority"))) {
+			if (Util::IconButton("##down", Icons::TI(ICON_TI_CHEVRON_DOWN), T("menu.presets.move_down", "Lower priority"))) {
 				moveId = id;
 				moveRaise = false;
 			}
@@ -569,7 +584,7 @@ void PresetsPageRenderer::RenderBaselineOrder()
 		ImGui::PopID();
 	}
 	if (!moveId.empty())
-		catalog.MoveBaseline(moveId, moveRaise);
+		catalog.MovePack(moveId, moveRaise);
 
 	ImGui::Spacing();
 	ImGui::Separator();
@@ -584,7 +599,7 @@ void PresetsPageRenderer::RenderList(float width)
 	const auto indices = catalog.Query(typeFilter, searchBuffer);
 
 	ImGui::BeginChild("##PresetList", ImVec2(width, 0), true);
-	RenderBaselineOrder();
+	RenderLoadOrder();
 	{
 		MenuFonts::FontRoleGuard heading(Menu::FontRole::Subheading);
 		ImGui::TextUnformatted(T("menu.presets.installed", "Installed"));
@@ -810,19 +825,8 @@ void PresetsPageRenderer::RenderDetail()
 				if (!catalog.IsConflictScanDone()) {
 					if (pack->valid)
 						Util::Text::WrappedSecondary("%s", T("menu.presets.conflict_checking", "Checking for conflicts..."));
-				} else if (catalog.ConflictsWithActivePack(pack->id)) {
-					Util::Text::WrappedWarning("%s", T("menu.presets.conflict_active", "Cannot be applied: it sets values the active preset sets differently."));
-					DrawConflictingSettings(pack->id, catalog.GetActivePackId());
-				} else if (!catalog.IsScenePackEnabled(pack->id) && !catalog.IsBaselineEnabled(pack->id)) {
-					const auto conflicts = catalog.GetConflictingPacks(pack->id);
-					if (!conflicts.empty()) {
-						Util::Text::WrappedWarning("%s", T("menu.presets.conflict_disabled", "Enabling this preset will disable:"));
-						for (const auto& id : conflicts)
-							if (const auto* other = catalog.FindPack(id)) {
-								ImGui::BulletText("%s", other->name.c_str());
-								DrawConflictingSettings(pack->id, id);
-							}
-					}
+				} else {
+					DrawConflicts(catalog, *pack);
 				}
 			}
 
@@ -863,8 +867,8 @@ void PresetsPageRenderer::RenderDetail()
 	if (pack->hasCSPresets) {
 		ImGui::Spacing();
 		ImGui::TextDisabled("%s", pack->IsPipelineNeutral() ?
-									  T("menu.presets.cs_stack_note",
-										  "Applying adds this pack's CS Presets to the scene layer alongside the active preset. Presets that set the same settings differently are disabled first.") :
+									  T("menu.presets.cs_stack_order_note",
+										  "Applying adds this pack's CS Presets to the scene layer alongside the active preset, at the top of the load order.") :
 									  T("menu.presets.cs_layer_note",
 										  "Applying makes this pack's CS Presets the active scene layer, replacing the previous pack's."));
 	}
