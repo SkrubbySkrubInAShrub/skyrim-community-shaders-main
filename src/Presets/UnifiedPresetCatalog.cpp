@@ -294,14 +294,16 @@ namespace
 				for (const auto& [key, value] : PresetActivation::Describe(relative, *document))
 					footprint.try_emplace(key, value);
 		}
-		const auto manifest = UnifiedPresetCatalog::ReadPackManifest(pack.rootPath);
-		for (const auto& spec : SceneSettingsManager::kTransitionControlSpecs)
-			if (manifest.contains(spec.key))
-				footprint[std::string("transition/") + spec.key] = manifest.at(spec.key);
-		// Only the active CS or Effects 11 pack sets handoffs (LoadSceneControl), so a pipeline-neutral pack's
-		// sceneControl is never applied and must not make it conflict.
-		if (!pack.pipelineNeutral && manifest.contains(UnifiedPresetCatalog::kSceneControlKey))
-			PresetActivation::CollectValues(manifest.at(UnifiedPresetCatalog::kSceneControlKey), "handoff", footprint);
+		// Transition controls and handoffs come only from the active pack (DiscoverPresetMetadata, LoadSceneControl).
+		// A pipeline-neutral pack is never active, so its values are not applied and must not make it conflict.
+		if (!pack.pipelineNeutral) {
+			const auto manifest = UnifiedPresetCatalog::ReadPackManifest(pack.rootPath);
+			for (const auto& spec : SceneSettingsManager::kTransitionControlSpecs)
+				if (manifest.contains(spec.key))
+					footprint[std::string("transition/") + spec.key] = manifest.at(spec.key);
+			if (manifest.contains(UnifiedPresetCatalog::kSceneControlKey))
+				PresetActivation::CollectValues(manifest.at(UnifiedPresetCatalog::kSceneControlKey), "handoff", footprint);
+		}
 		return footprint;
 	}
 
