@@ -40,8 +40,8 @@ struct ExtendedMaterials : Feature
 
 		uint EnableShadows = 1;
 		uint EnableParallaxWarpingFix = 1;
-
-		uint pad[2]{};
+		uint ExtendTerrainIntoLod = 1;
+		uint EnableExtendedTerrainLodNoise = 0;
 	};
 	STATIC_ASSERT_ALIGNAS_16(Settings);
 
