@@ -140,7 +140,7 @@ void ExtendedMaterials::DrawSettings()
 	if (auto _tt = Util::HoverTooltipWrapper()) {
 		ImGui::Text("%s", T(TKEY("extend_terrain_into_lod_tooltip"),
 							  "Draws distant terrain with the same landscape textures as nearby terrain, so the two match. "
-							  "When disabled, distant terrain uses its LOD textures. "));
+							  "When disabled, distant terrain uses its LOD textures and nearby terrain fades to them. "));
 	}
 	{
 		auto _ = Util::DisableGuard(!settings.ExtendTerrainIntoLod);

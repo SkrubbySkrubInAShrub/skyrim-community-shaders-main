@@ -1396,7 +1396,7 @@
     "feature.extended_materials.enable_shadows": "Enable Soft Shadows",
     "feature.extended_materials.enable_shadows_tooltip": "Enables cheap soft shadows when using parallax. This applies to all directional and point lights. ",
     "feature.extended_materials.extend_terrain_into_lod": "Extend Terrain Into LOD",
-    "feature.extended_materials.extend_terrain_into_lod_tooltip": "Draws distant terrain with the same landscape textures as nearby terrain, so the two match. When disabled, distant terrain uses its LOD textures. ",
+    "feature.extended_materials.extend_terrain_into_lod_tooltip": "Draws distant terrain with the same landscape textures as nearby terrain, so the two match. When disabled, distant terrain uses its LOD textures and nearby terrain fades to them. ",
     "feature.extended_materials.key_feature_1": "Parallax occlusion mapping for depth",
     "feature.extended_materials.key_feature_2": "Complex material blending",
     "feature.extended_materials.key_feature_3": "Terrain heightmap support",

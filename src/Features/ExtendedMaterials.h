@@ -85,6 +85,9 @@ struct ExtendedMaterials : Feature
 	 */
 	bool TerrainVTActive() const;
 
+	/** @brief True while LOD terrain draws the landscape layers; otherwise it draws its LOD textures and loaded terrain fades to them. */
+	bool ExtendsTerrainIntoLod() const { return loaded && settings.ExtendTerrainIntoLod && TerrainVTActive(); }
+
 	/**
 	 * @brief Resolves the current Lighting draw's height textures to height pyramid slices,
 	 * building any pyramid seen for the first time, writes them to the permutation buffer and
